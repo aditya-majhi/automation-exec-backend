@@ -1,0 +1,402 @@
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from typing import Dict, Any, List
+
+import pandas as pd
+from flask import Flask, jsonify, request, send_file
+from dotenv import load_dotenv
+import google.generativeai as genai
+
+load_dotenv()
+
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip()
+GEMINI_ENABLED = bool(GEMINI_API_KEY)
+
+if GEMINI_ENABLED:
+    try:
+        genai.configure(api_key=GEMINI_API_KEY)
+        _gemini_model = genai.GenerativeModel(model_name=GEMINI_MODEL)
+    except Exception:
+        GEMINI_ENABLED = False
+        _gemini_model = None
+else:
+    _gemini_model = None
+
+app = Flask(__name__)
+
+EXECUTIONS: Dict[str, Dict[str, Any]] = {}
+EXEC_LOCK = threading.Lock()
+
+INTERNAL_TOKEN = os.getenv("PY_EXECUTION_INTERNAL_TOKEN", "").strip()
+DEFAULT_TIMEOUT = int(os.getenv("PY_EXEC_TIMEOUT_SEC", "300"))
+
+
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+@app.before_request
+def _internal_auth_guard():
+    if request.path == "/health":
+        return None
+    if not INTERNAL_TOKEN:
+        return jsonify({"success": False, "message": "Internal token not configured"}), 500
+    incoming = request.headers.get("x-internal-token", "")
+    if incoming != INTERNAL_TOKEN:
+        return jsonify({"success": False, "message": "Unauthorized"}), 401
+    return None
+
+
+def _normalize_value(value: Any) -> Any:
+    try:
+        if pd.isna(value):
+            return None
+    except Exception:
+        pass
+    return value
+
+
+def _sanitize_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    clean: Dict[str, Any] = {}
+    for k, v in row.items():
+        if k is None:
+            continue
+        key = str(k).strip()
+        if not key:
+            continue
+        clean[key] = _normalize_value(v)
+    return clean
+
+
+def inject_data_into_script(base_script: str, row_data: Dict[str, Any]) -> str:
+    clean_script = (base_script or "").replace("\\n", "\n")
+    row_header = f"Row = {json.dumps(row_data, ensure_ascii=False, indent=2)}\n\n"
+    return row_header + clean_script
+
+
+def _ensure_headless(script: str) -> str:
+    out = script
+    if "FirefoxOptions()" in out and '--headless' not in out and '"--headless"' not in out:
+        binary_path = os.environ.get("FIREFOX_BINARY_PATH", "")
+        binary_line = f'\n    options.binary_location = r"{binary_path}"' if binary_path else ""
+        out = out.replace(
+            "options = FirefoxOptions()",
+            f'options = FirefoxOptions()\n    options.add_argument("--headless")\n    options.add_argument("--width=1366")\n    options.add_argument("--height=768"){binary_line}',
+        )
+    return out
+
+
+def execute_test_locally(base_script: str, row_data: Dict[str, Any], timeout_sec: int = DEFAULT_TIMEOUT) -> Dict[str, Any]:
+    clean_row = _sanitize_row(row_data)
+    final_content = _ensure_headless(inject_data_into_script(base_script, clean_row))
+
+    with tempfile.TemporaryDirectory(prefix="exec_py_") as tmp_dir:
+        file_name = f"temp_run_{int(time.time() * 1000)}.py"
+        full_path = os.path.join(tmp_dir, file_name)
+
+        with open(full_path, "w", encoding="utf-8") as f:
+            f.write(final_content)
+
+        try:
+            process = subprocess.run(
+                [sys.executable, "-m", "pytest", file_name, "-s"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                cwd=tmp_dir,
+                timeout=timeout_sec,
+            )
+            return {
+                "success": process.returncode == 0,
+                "stdout": process.stdout,
+                "stderr": process.stderr,
+                "returnCode": process.returncode,
+            }
+        except subprocess.TimeoutExpired as e:
+            return {
+                "success": False,
+                "stdout": e.stdout or "",
+                "stderr": f"Execution timeout after {timeout_sec}s",
+                "returnCode": -1,
+            }
+        except Exception as e:
+            return {
+                "success": False,
+                "stdout": "",
+                "stderr": str(e),
+                "returnCode": -2,
+            }
+
+
+def _generate_ai_summary_fallback(results_list: List[Dict[str, Any]]) -> str:
+    total = len(results_list)
+    passed = sum(1 for r in results_list if r.get("Status") == "PASS")
+    failed = total - passed
+    return (
+        f"Execution Overview:\n"
+        f"- Total: {total}\n"
+        f"- Passed: {passed}\n"
+        f"- Failed: {failed}\n\n"
+        f"Recommended Actions:\n"
+        f"- Review failed logs and locator stability.\n"
+        f"- Re-run failed rows with verbose logging."
+    )
+
+
+def _generate_ai_summary(results_list: List[Dict[str, Any]]) -> str:
+    if not results_list:
+        return "No execution data available for summary."
+
+    if not GEMINI_ENABLED or _gemini_model is None:
+        return _generate_ai_summary_fallback(results_list)
+
+    report_data = []
+    for idx, item in enumerate(results_list, start=1):
+        block = [
+            f"--- Result {idx} ---",
+            f"Test Case: {item.get('Test Case', '-')}",
+            f"Status: {item.get('Status', '-')}",
+            f"Input Data: {json.dumps(item.get('Data', {}), ensure_ascii=False)}",
+        ]
+        if item.get("Status") == "FAIL":
+            log_text = str(item.get("Log", ""))
+            block.append(f"Error Snippet: {log_text[-1200:]}")
+        report_data.append("\n".join(block))
+
+    system_prompt = (
+        "You are an expert QA Automation Lead. "
+        "Analyze execution results and produce concise, actionable summary."
+    )
+
+    user_prompt = (
+        "Analyze this execution batch:\n\n"
+        + "\n\n".join(report_data)
+        + "\n\nFormat response as:\n"
+          "- Execution Overview\n"
+          "- Key Failure Patterns\n"
+          "- Recommended Actions"
+    )
+
+    try:
+        chat = _gemini_model.start_chat()
+        response = chat.send_message([{"text": system_prompt + "\n\n" + user_prompt}])
+        return response.candidates[0].content.parts[0].text
+    except Exception:
+        return _generate_ai_summary_fallback(results_list)
+
+
+def _run_execution_job(execution_id: str, payload: Dict[str, Any]) -> None:
+    with EXEC_LOCK:
+        EXECUTIONS[execution_id]["status"] = "running"
+        EXECUTIONS[execution_id]["startedAt"] = _now_iso()
+
+    try:
+        test_cases = payload.get("testCases", [])
+        timeout_sec = int(payload.get("runConfig", {}).get("timeoutSec", DEFAULT_TIMEOUT))
+
+        all_results_for_ai = []
+        case_results = []
+
+        for tc in test_cases:
+            tc_id = tc.get("testCaseId")
+            tc_name = tc.get("name", f"testcase-{tc_id}")
+            final_script = tc.get("finalScript", "")
+            rows = tc.get("rows", [])
+
+            per_row = []
+            for i, row in enumerate(rows):
+                clean_row = _sanitize_row(row)
+                res = execute_test_locally(final_script, clean_row, timeout_sec=timeout_sec)
+                status = "PASS" if res["success"] else "FAIL"
+
+                row_result = {
+                    "rowNumber": i + 1,
+                    "status": status,
+                    "stdout": res.get("stdout", ""),
+                    "stderr": res.get("stderr", ""),
+                    "inputData": clean_row,
+                }
+                per_row.append(row_result)
+
+                all_results_for_ai.append({
+                    "Test Case": tc_name,
+                    "Status": status,
+                    "Data": clean_row,
+                    "Log": res.get("stdout", ""),
+                })
+
+            case_results.append({
+                "testCaseId": tc_id,
+                "name": tc_name,
+                "rows": per_row,
+                "passCount": sum(1 for r in per_row if r["status"] == "PASS"),
+                "failCount": sum(1 for r in per_row if r["status"] == "FAIL"),
+            })
+
+        summary = _generate_ai_summary(all_results_for_ai)
+
+        with EXEC_LOCK:
+            EXECUTIONS[execution_id]["status"] = "completed"
+            EXECUTIONS[execution_id]["completedAt"] = _now_iso()
+            EXECUTIONS[execution_id]["result"] = {
+                "cases": case_results,
+                "summary": summary,
+                "totalCases": len(case_results),
+                "totalRows": sum(len(c["rows"]) for c in case_results),
+                "totalPass": sum(c["passCount"] for c in case_results),
+                "totalFail": sum(c["failCount"] for c in case_results),
+            }
+    except Exception:
+        with EXEC_LOCK:
+            EXECUTIONS[execution_id]["status"] = "failed"
+            EXECUTIONS[execution_id]["completedAt"] = _now_iso()
+            EXECUTIONS[execution_id]["error"] = traceback.format_exc()
+
+
+@app.get("/health")
+def health():
+    return jsonify({"ok": True, "service": "python-execution", "time": _now_iso()}), 200
+
+
+@app.post("/v1/templates/generate/<test_case_id>")
+def generate_template(test_case_id: str):
+    data = request.get_json(silent=True) or {}
+    test_case = data.get("testCase")
+
+    if not test_case:
+        return jsonify({"error": "testCase is required"}), 400
+
+    tc_name = str(test_case.get("name") or "testcase").strip()
+    recorded = test_case.get("recordedVars") or []
+    source = test_case.get("sourceVars") or []
+    columns = list(dict.fromkeys([x for x in recorded if x])) + [" "] + list(dict.fromkeys([x for x in source if x]))
+
+    df = pd.DataFrame(columns=columns)
+
+    xbuf = io.BytesIO()
+    with pd.ExcelWriter(xbuf, engine="xlsxwriter") as writer:
+        df.to_excel(writer, index=False, sheet_name="TestData")
+
+    xbuf.seek(0)
+
+    safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in tc_name)
+
+    return send_file(
+        xbuf,
+        mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        as_attachment=True,
+        download_name=f"{safe_name}.xlsx",
+    )
+
+
+@app.route("/v1/executions/start", methods=["POST"])
+def start_execution():
+    files = request.files.getlist("files")
+    if not files:
+        return jsonify({"success": False, "message": "At least one Excel file is required"}), 400
+
+    raw_execution_id = (request.form.get("executionId") or "").strip()
+    execution_id = raw_execution_id or f"exec_{int(time.time())}"
+
+    try:
+        test_cases_meta = json.loads(request.form.get("testCases", "[]"))
+        run_config = json.loads(request.form.get("runConfig", "{}"))
+    except json.JSONDecodeError as e:
+        return jsonify({"success": False, "message": f"Invalid JSON in form fields: {str(e)}"}), 400
+
+    file_test_case_ids = request.form.getlist("fileTestCaseIds")
+
+    if not isinstance(test_cases_meta, list) or not test_cases_meta:
+        return jsonify({"success": False, "message": "testCases is required"}), 400
+
+    if len(file_test_case_ids) != len(files):
+        return jsonify({"success": False, "message": "files and fileTestCaseIds count mismatch"}), 400
+
+    meta_by_id = {}
+    for tc in test_cases_meta:
+        tc_id = str(tc.get("testCaseId", "")).strip()
+        if tc_id:
+            meta_by_id[tc_id] = tc
+
+    test_cases = []
+    for i, file in enumerate(files):
+        tc_id = str(file_test_case_ids[i]).strip()
+        if not tc_id:
+            return jsonify({"success": False, "message": "Empty testCaseId in fileTestCaseIds"}), 400
+
+        tc_meta = meta_by_id.get(tc_id)
+        if not tc_meta:
+            return jsonify({"success": False, "message": f"Unknown testCaseId in file mapping: {tc_id}"}), 400
+
+        try:
+            df = pd.read_excel(file)
+            rows = df.where(pd.notna(df), None).to_dict(orient="records")
+        except Exception as e:
+            return jsonify({
+                "success": False,
+                "message": f"Failed to read Excel for testCaseId {tc_id}: {str(e)}",
+            }), 400
+
+        test_cases.append({
+            "testCaseId": tc_meta["testCaseId"],
+            "name": tc_meta["name"],
+            "finalScript": tc_meta["finalScript"],
+            "rows": rows,
+        })
+
+    payload = {
+        "executionId": execution_id,
+        "runConfig": run_config or {"timeoutSec": DEFAULT_TIMEOUT},
+        "testCases": test_cases,
+    }
+
+    with EXEC_LOCK:
+        if execution_id in EXECUTIONS and EXECUTIONS[execution_id]["status"] in {"queued", "running"}:
+            return jsonify({"success": False, "message": "Execution already running"}), 409
+
+        EXECUTIONS[execution_id] = {
+            "executionId": execution_id,
+            "status": "queued",
+            "createdAt": _now_iso(),
+            "result": None,
+            "error": None,
+        }
+
+    thread = threading.Thread(
+        target=_run_execution_job,
+        args=(execution_id, payload),
+        daemon=True,
+    )
+    thread.start()
+
+    return jsonify({
+        "success": True,
+        "data": {
+            "executionId": execution_id,
+            "status": "queued",
+        },
+    }), 202
+
+
+@app.get("/v1/executions/<execution_id>")
+def get_execution(execution_id: str):
+    with EXEC_LOCK:
+        state = EXECUTIONS.get(execution_id)
+
+    if not state:
+        return jsonify({"success": False, "message": "Execution not found"}), 404
+
+    return jsonify({"success": True, "data": state}), 200
+
+
+if __name__ == "__main__":
+    port = int(os.getenv("PORT", "5055"))
+    app.run(host="0.0.0.0", port=port, debug=False)
