@@ -177,12 +177,12 @@ def _generate_ai_summary(results_list: List[Dict[str, Any]]) -> str:
     )
 
     user_prompt = (
-        "Analyze this execution batch:\n\n"
+        "Please analyze the following execution batch results:\n\n"
         + "\n\n".join(report_data)
-        + "\n\nFormat response as:\n"
-          "- Execution Overview\n"
-          "- Key Failure Patterns\n"
-          "- Recommended Actions"
+        + """\n\nFormat your response with:
+        - Execution Overview: (Total pass/fail and overall health)
+        - Key Failure Patterns: (Identify if specific data or variables caused multiple failures)
+        - Recommended Actions: (Technical suggestions for the Automation Testing User)"""
     )
 
     try:
@@ -277,7 +277,13 @@ def generate_template(test_case_id: str):
     tc_name = str(test_case.get("name") or "testcase").strip()
     recorded = test_case.get("recordedVars") or []
     source = test_case.get("sourceVars") or []
-    columns = list(dict.fromkeys([x for x in recorded if x])) + [" "] + list(dict.fromkeys([x for x in source if x]))
+    recorded_clean = [x for x in recorded if x]
+    source_clean = [x for x in source if x]
+
+    if recorded_clean and source_clean:
+        columns = recorded_clean + [" "] + source_clean
+    else:
+        columns = recorded_clean or source_clean
 
     df = pd.DataFrame(columns=columns)
 
