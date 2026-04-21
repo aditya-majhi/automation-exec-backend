@@ -137,6 +137,12 @@ def execute_test_locally(base_script: str, row_data: Dict[str, Any], timeout_sec
     clean_row = _sanitize_row(row_data)
     final_content = _ensure_headless(inject_data_into_script(base_script, clean_row))
 
+    print("\n" + "=" * 80)
+    print("FINAL EXECUTED SCRIPT")
+    print("=" * 80)
+    print(final_content)
+    print("=" * 80 + "\n")
+
     with tempfile.TemporaryDirectory(prefix="exec_py_") as tmp_dir:
         file_name = f"temp_run_{int(time.time() * 1000)}.py"
         full_path = os.path.join(tmp_dir, file_name)
@@ -383,7 +389,8 @@ def start_execution():
 
         try:
             df = pd.read_excel(file)
-            rows = df.where(pd.notna(df), None).to_dict(orient="records")
+            df = df.astype(object).fillna("")
+            rows = df.to_dict(orient="records")
         except Exception as e:
             return jsonify({
                 "success": False,
