@@ -7,6 +7,8 @@ import tempfile
 import threading
 import time
 import traceback
+import datetime as dt
+from decimal import Decimal
 from typing import Dict, Any, List
 
 import pandas as pd
@@ -56,11 +58,48 @@ def _internal_auth_guard():
 
 
 def _normalize_value(value: Any) -> Any:
+    if value is None:
+        return None
+    # Pandas missing values: NaN, NaT, etc.
     try:
         if pd.isna(value):
             return None
     except Exception:
         pass
+
+    # Datetime-like values are not always JSON serializable.
+    if isinstance(value, pd.Timestamp):
+        return value.isoformat()
+    if isinstance(value, (dt.datetime, dt.date, dt.time)):
+        return value.isoformat()
+
+    # Numeric wrapper type.
+    if isinstance(value, Decimal):
+        return float(value)
+
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+
+    # Handle nested structures.
+    if isinstance(value, dict):
+        out: Dict[str, Any] = {}
+        for k, v in value.items():
+            if k is None:
+                continue
+            out[str(k)] = _normalize_value(v)
+        return out
+
+    if isinstance(value, (list, tuple, set)):
+        return [_normalize_value(v) for v in value]
+
+    # Numpy scalar fallback (int64, float64, bool_, etc.)
+    item = getattr(value, "item", None)
+    if callable(item):
+        try:
+            return _normalize_value(item())
+        except Exception:
+            pass
+
     return value
 
 
@@ -78,7 +117,7 @@ def _sanitize_row(row: Dict[str, Any]) -> Dict[str, Any]:
 
 def inject_data_into_script(base_script: str, row_data: Dict[str, Any]) -> str:
     clean_script = (base_script or "").replace("\\n", "\n")
-    row_header = f"Row = {json.dumps(row_data, ensure_ascii=False, indent=2)}\n\n"
+    row_header = f"Row = {json.dumps(row_data, ensure_ascii=False, indent=2, default=str)}\n\n"
     return row_header + clean_script
 
 
