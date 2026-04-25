@@ -1,3 +1,4 @@
+from ast import pattern
 import io
 import json
 import os
@@ -10,6 +11,8 @@ import traceback
 import datetime as dt
 from decimal import Decimal
 from typing import Dict, Any, List
+import re
+import logging
 
 import pandas as pd
 from flask import Flask, jsonify, request, send_file
@@ -33,6 +36,12 @@ else:
     _gemini_model = None
 
 app = Flask(__name__)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(threadName)s | %(message)s",
+    force=True,
+)
 
 EXECUTIONS: Dict[str, Dict[str, Any]] = {}
 EXEC_LOCK = threading.Lock()
@@ -102,6 +111,31 @@ def _normalize_value(value: Any) -> Any:
 
     return value
 
+def _inject_runtime_row(script_text: str, row_data: Dict[str, Any]) -> str:
+    out = (script_text or "").replace("\n", "\n")
+    # row_data is already sanitized before calling this.
+    row_literal = repr(row_data)
+
+    runtime_block = (
+        "    global Row\n"
+        f"    Row = {row_literal}\n"
+    )
+
+    # Insert right after: def test_recording(self):
+    pattern = r"(^\s*def\s+test_recording\s*\(\s*self\s*\)\s*:\s*$)"
+    if re.search(pattern, out, flags=re.MULTILINE):
+        out = re.sub(
+            pattern,
+            lambda m: m.group(1) + "\n" + runtime_block,
+            out,
+            count=1,
+            flags=re.MULTILINE,
+        )
+    else:
+        # Fallback if function signature is different
+        out = runtime_block + "\n" + out
+
+    return out
 
 def _sanitize_row(row: Dict[str, Any]) -> Dict[str, Any]:
     clean: Dict[str, Any] = {}
@@ -115,10 +149,38 @@ def _sanitize_row(row: Dict[str, Any]) -> Dict[str, Any]:
     return clean
 
 
+def _to_py_literal(value: Any) -> str:
+    if value is None:
+        return '""'
+    if isinstance(value, bool):
+        return "True" if value else "False"
+    if isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, (list, dict)):
+        return repr(value)
+    return repr(str(value))
+
 def inject_data_into_script(base_script: str, row_data: Dict[str, Any]) -> str:
-    clean_script = (base_script or "").replace("\\n", "\n")
-    row_header = f"Row = {json.dumps(row_data, ensure_ascii=False, indent=2, default=str)}\n\n"
-    return row_header + clean_script
+    script = (base_script or "").replace("\\n", "\n")
+    out = script
+
+    for key, val in row_data.items():
+        literal = _to_py_literal(val)
+        k = re.escape(str(key))
+
+        patterns = [
+            r'Row\[\s*"' + k + r'"\s*\]',
+            r"Row\[\s*'" + k + r"'\s*\]",
+            r'Row\.get\(\s*"' + k + r'"\s*\)',
+            r"Row\.get\(\s*'" + k + r"'\s*\)",
+            r'Row\.get\(\s*"' + k + r'"\s*,\s*""\s*\)',
+            r"Row\.get\(\s*'" + k + r"'\s*,\s*''\s*\)",
+        ]
+
+        for p in patterns:
+            out = re.sub(p, literal, out)
+
+    return out
 
 
 def _ensure_headless(script: str) -> str:
@@ -132,25 +194,41 @@ def _ensure_headless(script: str) -> str:
         )
     return out
 
+def _log_final_script(final_content: str, marker: str = "") -> None:
+    banner = "=" * 80
+    label = "FINAL EXECUTED SCRIPT"
+    if marker:
+        label = f"{label} | {marker}"
+    msg = f"\n{banner}\n{label}\n{banner}\n{final_content}\n{banner}\n"
+    app.logger.info(msg)
 
-def execute_test_locally(base_script: str, row_data: Dict[str, Any], timeout_sec: int = DEFAULT_TIMEOUT) -> Dict[str, Any]:
+def execute_test_locally(
+    base_script: str,
+    row_data: Dict[str, Any],
+    timeout_sec: int = DEFAULT_TIMEOUT,
+    marker: str = "",
+) -> Dict[str, Any]:
     clean_row = _sanitize_row(row_data)
-    final_content = _ensure_headless(inject_data_into_script(base_script, clean_row))
+    # 1) Runtime script: keep Row-based logic, define Row explicitly
+    runtime_content = _ensure_headless(_inject_runtime_row(base_script, clean_row))
 
-    print("\n" + "=" * 80)
-    print("FINAL EXECUTED SCRIPT")
-    print("=" * 80)
-    print(final_content)
-    print("=" * 80 + "\n")
+    # 2) Log preview: replace Row[...] with concrete literals for readability
+    try:
+        preview_content = _ensure_headless(inject_data_into_script(base_script, clean_row))
+    except Exception as e:
+        preview_content = f"# Preview generation failed: {e}\n" + runtime_content
+
+    _log_final_script(preview_content, f"{marker} | injected-preview")
+    _log_final_script(runtime_content, f"{marker} | runtime-row-script")
 
     with tempfile.TemporaryDirectory(prefix="exec_py_") as tmp_dir:
         file_name = f"temp_run_{int(time.time() * 1000)}.py"
         full_path = os.path.join(tmp_dir, file_name)
 
         with open(full_path, "w", encoding="utf-8") as f:
-            f.write(final_content)
+            f.write(runtime_content)
 
-        try:
+        try: 
             process = subprocess.run(
                 [sys.executable, "-m", "pytest", file_name, "-s"],
                 stdout=subprocess.PIPE,
@@ -166,20 +244,9 @@ def execute_test_locally(base_script: str, row_data: Dict[str, Any], timeout_sec
                 "returnCode": process.returncode,
             }
         except subprocess.TimeoutExpired as e:
-            return {
-                "success": False,
-                "stdout": e.stdout or "",
-                "stderr": f"Execution timeout after {timeout_sec}s",
-                "returnCode": -1,
-            }
+            return {"success": False, "stdout": e.stdout or "", "stderr": f"Execution timeout after {timeout_sec}s", "returnCode": -1}
         except Exception as e:
-            return {
-                "success": False,
-                "stdout": "",
-                "stderr": str(e),
-                "returnCode": -2,
-            }
-
+            return {"success": False, "stdout": "", "stderr": str(e), "returnCode": -2}
 
 def _generate_ai_summary_fallback(results_list: List[Dict[str, Any]]) -> str:
     total = len(results_list)
@@ -259,7 +326,12 @@ def _run_execution_job(execution_id: str, payload: Dict[str, Any]) -> None:
             per_row = []
             for i, row in enumerate(rows):
                 clean_row = _sanitize_row(row)
-                res = execute_test_locally(final_script, clean_row, timeout_sec=timeout_sec)
+                res = execute_test_locally(
+                    final_script,
+                    clean_row,
+                    timeout_sec=timeout_sec,
+                    marker=f"executionId={execution_id} | testCase={tc_name} | row={i + 1}",
+                )
                 status = "PASS" if res["success"] else "FAIL"
 
                 row_result = {
@@ -391,6 +463,15 @@ def start_execution():
             df = pd.read_excel(file)
             df = df.astype(object).fillna("")
             rows = df.to_dict(orient="records")
+            # Log extracted Excel data for this test case (trimmed preview)
+            app.logger.info(
+                "Excel extracted | testCaseId=%s | file=%s | rows=%d | columns=%s | preview=%s",
+                tc_id,
+                getattr(file, "filename", "unknown"),
+                len(rows),
+                list(df.columns),
+                json.dumps(rows[:3], ensure_ascii=False, default=str),  # first 3 rows preview
+            )
         except Exception as e:
             return jsonify({
                 "success": False,
