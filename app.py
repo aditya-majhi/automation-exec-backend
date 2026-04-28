@@ -242,7 +242,9 @@ def execute_test_locally(
                 "stdout": process.stdout,
                 "stderr": process.stderr,
                 "returnCode": process.returncode,
-            }
+                "injectedPreview": preview_content[-3000:],
+                "runtimeScript": runtime_content[-3000:],
+}
         except subprocess.TimeoutExpired as e:
             return {"success": False, "stdout": e.stdout or "", "stderr": f"Execution timeout after {timeout_sec}s", "returnCode": -1}
         except Exception as e:
@@ -278,6 +280,9 @@ def _generate_ai_summary(results_list: List[Dict[str, Any]]) -> str:
             f"Status: {item.get('Status', '-')}",
             f"Input Data: {json.dumps(item.get('Data', {}), ensure_ascii=False)}",
         ]
+        script_snippet = str(item.get("InjectedScript", "") or "")
+        if script_snippet:
+            block.append(f"Injected Script Snippet: {script_snippet[-1200:]}")
         if item.get("Status") == "FAIL":
             log_text = str(item.get("Log", ""))
             block.append(f"Error Snippet: {log_text[-1200:]}")
@@ -309,6 +314,12 @@ def _run_execution_job(execution_id: str, payload: Dict[str, Any]) -> None:
     with EXEC_LOCK:
         EXECUTIONS[execution_id]["status"] = "running"
         EXECUTIONS[execution_id]["startedAt"] = _now_iso()
+        EXECUTIONS[execution_id]["progress"] = {
+            "currentTestCaseId": None,
+            "currentTestCaseName": None,
+            "currentRow": 0,
+            "totalRowsInCase": 0,
+        }
 
     try:
         test_cases = payload.get("testCases", [])
@@ -323,9 +334,31 @@ def _run_execution_job(execution_id: str, payload: Dict[str, Any]) -> None:
             final_script = tc.get("finalScript", "")
             rows = tc.get("rows", [])
 
+            file_fallbacks = tc.get("fileFallbacks", {}) or {}
+            if not isinstance(file_fallbacks, dict):
+                file_fallbacks = {}
+
             per_row = []
             for i, row in enumerate(rows):
+                with EXEC_LOCK:
+                    EXECUTIONS[execution_id]["progress"] = {
+                        "currentTestCaseId": tc_id,
+                        "currentTestCaseName": tc_name,
+                        "currentRow": i + 1,
+                        "totalRowsInCase": len(rows),
+                    }
+
                 clean_row = _sanitize_row(row)
+
+                # 3.2: Fill only empty Excel values from file fallback map
+                for k, v in file_fallbacks.items():
+                    key = str(k).strip()
+                    if not key:
+                        continue
+                    existing = clean_row.get(key)
+                    if existing is None or str(existing).strip() == "":
+                        clean_row[key] = v
+
                 res = execute_test_locally(
                     final_script,
                     clean_row,
@@ -363,6 +396,7 @@ def _run_execution_job(execution_id: str, payload: Dict[str, Any]) -> None:
         with EXEC_LOCK:
             EXECUTIONS[execution_id]["status"] = "completed"
             EXECUTIONS[execution_id]["completedAt"] = _now_iso()
+            EXECUTIONS[execution_id]["progress"] = None
             EXECUTIONS[execution_id]["result"] = {
                 "cases": case_results,
                 "summary": summary,
@@ -375,8 +409,8 @@ def _run_execution_job(execution_id: str, payload: Dict[str, Any]) -> None:
         with EXEC_LOCK:
             EXECUTIONS[execution_id]["status"] = "failed"
             EXECUTIONS[execution_id]["completedAt"] = _now_iso()
+            EXECUTIONS[execution_id]["progress"] = None
             EXECUTIONS[execution_id]["error"] = traceback.format_exc()
-
 
 @app.get("/health")
 def health():
