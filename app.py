@@ -302,6 +302,9 @@ def _generate_ai_summary(results_list: List[Dict[str, Any]]) -> str:
         - Recommended Actions: (Technical suggestions for the Automation Testing User)"""
     )
 
+    print("=== AI SUMMARY PROMPT ===")
+    print(user_prompt)
+
     try:
         chat = _gemini_model.start_chat()
         response = chat.send_message([{"text": system_prompt + "\n\n" + user_prompt}])
@@ -381,6 +384,7 @@ def _run_execution_job(execution_id: str, payload: Dict[str, Any]) -> None:
                     "Status": status,
                     "Data": clean_row,
                     "Log": res.get("stdout", ""),
+                    "InjectedScript": res.get("injectedPreview", ""),
                 })
 
             case_results.append({
