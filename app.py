@@ -326,6 +326,21 @@ def _run_execution_job(execution_id: str, payload: Dict[str, Any]) -> None:
 
     try:
         test_cases = payload.get("testCases", [])
+        with EXEC_LOCK:
+            EXECUTIONS[execution_id]["caseProgress"] = [
+                {
+                    "testCaseId": str(tc.get("testCaseId") or ""),
+                    "name": str(tc.get("name") or f"testcase-{tc.get('testCaseId')}"),
+                    "status": "queued",
+                    "currentRow": 0,
+                    "totalRows": len(tc.get("rows", []) or []),
+                    "passCount": 0,
+                    "failCount": 0,
+                    "startedAt": None,
+                    "completedAt": None,
+                }
+                for tc in test_cases
+            ]
         timeout_sec = int(payload.get("runConfig", {}).get("timeoutSec", DEFAULT_TIMEOUT))
 
         all_results_for_ai = []
@@ -336,6 +351,15 @@ def _run_execution_job(execution_id: str, payload: Dict[str, Any]) -> None:
             tc_name = tc.get("name", f"testcase-{tc_id}")
             final_script = tc.get("finalScript", "")
             rows = tc.get("rows", [])
+
+            with EXEC_LOCK:
+                for cp in EXECUTIONS[execution_id].get("caseProgress", []):
+                    if cp.get("testCaseId") == tc_id:
+                        cp["status"] = "running"
+                        cp["startedAt"] = _now_iso()
+                        cp["currentRow"] = 0
+                        cp["totalRows"] = len(rows)
+                        break
 
             file_fallbacks = tc.get("fileFallbacks", {}) or {}
             if not isinstance(file_fallbacks, dict):
@@ -350,6 +374,13 @@ def _run_execution_job(execution_id: str, payload: Dict[str, Any]) -> None:
                         "currentRow": i + 1,
                         "totalRowsInCase": len(rows),
                     }
+
+                with EXEC_LOCK:
+                    for cp in EXECUTIONS[execution_id].get("caseProgress", []):
+                        if cp.get("testCaseId") == tc_id:
+                            cp["currentRow"] = i + 1
+                            cp["totalRows"] = len(rows)
+                            break
 
                 clean_row = _sanitize_row(row)
 
@@ -395,6 +426,17 @@ def _run_execution_job(execution_id: str, payload: Dict[str, Any]) -> None:
                 "failCount": sum(1 for r in per_row if r["status"] == "FAIL"),
             })
 
+            with EXEC_LOCK:
+                for cp in EXECUTIONS[execution_id].get("caseProgress", []):
+                    if cp.get("testCaseId") == tc_id:
+                        cp["status"] = "completed"
+                        cp["completedAt"] = _now_iso()
+                        cp["passCount"] = sum(1 for r in per_row if r["status"] == "PASS")
+                        cp["failCount"] = sum(1 for r in per_row if r["status"] == "FAIL")
+                        cp["currentRow"] = len(rows)
+                        cp["totalRows"] = len(rows)
+                        break
+
         summary = _generate_ai_summary(all_results_for_ai)
 
         with EXEC_LOCK:
@@ -415,6 +457,12 @@ def _run_execution_job(execution_id: str, payload: Dict[str, Any]) -> None:
             EXECUTIONS[execution_id]["completedAt"] = _now_iso()
             EXECUTIONS[execution_id]["progress"] = None
             EXECUTIONS[execution_id]["error"] = traceback.format_exc()
+
+        with EXEC_LOCK:
+            for cp in EXECUTIONS[execution_id].get("caseProgress", []):
+                if cp.get("status") == "running":
+                    cp["status"] = "failed"
+                    cp["completedAt"] = _now_iso()
 
 @app.get("/health")
 def health():
@@ -539,6 +587,20 @@ def start_execution():
             "createdAt": _now_iso(),
             "result": None,
             "error": None,
+            "caseProgress": [
+                {
+                    "testCaseId": str(tc.get("testCaseId", "")),
+                    "name": str(tc.get("name") or f"testcase-{tc.get('testCaseId')}"),
+                    "status": "queued",
+                    "currentRow": 0,
+                    "totalRows": 0,  # exact row count set when job starts
+                    "passCount": 0,
+                    "failCount": 0,
+                    "startedAt": None,
+                    "completedAt": None,
+                }
+                for tc in test_cases
+            ],       
         }
 
     thread = threading.Thread(
