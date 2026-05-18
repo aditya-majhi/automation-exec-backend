@@ -19,6 +19,11 @@ from flask import Flask, jsonify, request, send_file
 from dotenv import load_dotenv
 import google.generativeai as genai
 
+import base64
+import mimetypes
+from pathlib import Path
+import textwrap
+
 load_dotenv()
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
@@ -52,6 +57,77 @@ DEFAULT_TIMEOUT = int(os.getenv("PY_EXEC_TIMEOUT_SEC", "300"))
 
 def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+def _estimate_step_count(script_text: str) -> int:
+    """
+    Rough step estimate from Selenium-style script lines.
+    Keeps frontend "Steps" field useful even if exact runtime hooks are absent.
+    """
+    if not script_text:
+        return 0
+    count = 0
+    for line in script_text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        if "self.driver." in s or "self.wait." in s or "self.actions." in s:
+            count += 1
+    return count
+
+
+def _collect_latest_screenshot(tmp_dir: str) -> Dict[str, Any]:
+    """
+    Finds the newest image generated during pytest run and returns data URL payload.
+    """
+    app.logger.info("screenshot-scan start | tmp_dir=%s", tmp_dir)
+
+    exts = {".png", ".jpg", ".jpeg", ".webp"}
+    candidates: List[Path] = []
+    for root, _, files in os.walk(tmp_dir):
+        for name in files:
+            p = Path(root) / name
+            if p.suffix.lower() in exts:
+                candidates.append(p)
+
+    app.logger.info(
+        "screenshot-scan done | tmp_dir=%s | candidate_count=%d | candidates=%s",
+        tmp_dir,
+        len(candidates),
+        [str(p) for p in candidates[:10]],
+    )
+
+    if not candidates:
+        app.logger.warning("screenshot-scan empty | tmp_dir=%s", tmp_dir)
+        return {
+            "latestScreenshotUrl": None,
+            "latestScreenshot": None,
+            "screenshots": [],
+        }
+
+    latest = max(candidates, key=lambda p: p.stat().st_mtime)
+    mime = mimetypes.guess_type(str(latest))[0] or "image/png"
+    raw = latest.read_bytes()
+    app.logger.info(
+        "screenshot-selected | file=%s | mime=%s | bytes=%d",
+        str(latest),
+        mime,
+        len(raw),
+    )
+    b64 = base64.b64encode(raw).decode("ascii")
+    data_url = f"data:{mime};base64,{b64}"
+
+    shot_obj = {
+        "name": latest.name,
+        "mimeType": mime,
+        "url": data_url,
+        "capturedAt": dt.datetime.utcfromtimestamp(latest.stat().st_mtime).isoformat() + "Z",
+    }
+
+    return {
+        "latestScreenshotUrl": data_url,
+        "latestScreenshot": shot_obj,
+        "screenshots": [shot_obj],
+    }
 
 
 @app.before_request
@@ -194,6 +270,55 @@ def _ensure_headless(script: str) -> str:
         )
     return out
 
+def _inject_error_screenshot_fallback(script_text: str) -> str:
+    script = script_text or ""
+    marker = "_wrap_test_recording_with_screenshot_capture"
+    if marker in script:
+        return script
+
+    injection = textwrap.dedent("""
+    def _wrap_test_recording_with_screenshot_capture():
+        for _name, _obj in list(globals().items()):
+            if not isinstance(_obj, type):
+                continue
+
+            _orig = getattr(_obj, "test_recording", None)
+            if not callable(_orig):
+                continue
+
+            def _copilot_wrapped_test_recording(self, *args, __orig=_orig, **kwargs):
+                def _save_shot(kind: str):
+                    try:
+                        import os
+                        import time
+                        _driver = getattr(self, "driver", None)
+                        if _driver:
+                            _shot = os.path.join(
+                                os.getcwd(),
+                                f"{kind}_last_step_{int(time.time() * 1000)}.png",
+                            )
+                            _driver.save_screenshot(_shot)
+                    except Exception:
+                        pass
+
+                try:
+                    result = __orig(self, *args, **kwargs)
+                    _save_shot("success")
+                    return result
+                except Exception as e:
+                    kind = "timeout" if "TimeoutException" in type(e).__name__ else "error"
+                    _save_shot(kind)
+                    raise
+
+            setattr(_copilot_wrapped_test_recording, "__name__", "_copilot_wrapped_test_recording")
+            setattr(_obj, "test_recording", _copilot_wrapped_test_recording)
+            break
+
+    _wrap_test_recording_with_screenshot_capture()
+    """).lstrip()
+
+    return script.rstrip() + "\n\n" + injection + "\n"
+
 def _log_final_script(final_content: str, marker: str = "") -> None:
     banner = "=" * 80
     label = "FINAL EXECUTED SCRIPT"
@@ -211,6 +336,7 @@ def execute_test_locally(
     clean_row = _sanitize_row(row_data)
     # 1) Runtime script: keep Row-based logic, define Row explicitly
     runtime_content = _ensure_headless(_inject_runtime_row(base_script, clean_row))
+    runtime_content = _inject_error_screenshot_fallback(runtime_content)
 
     # 2) Log preview: replace Row[...] with concrete literals for readability
     try:
@@ -237,6 +363,36 @@ def execute_test_locally(
                 cwd=tmp_dir,
                 timeout=timeout_sec,
             )
+
+            app.logger.info(
+                "pytest-finished | marker=%s | code=%s | stdout_tail=%s |       stderr_tail=%s",
+                marker,
+                process.returncode,
+                (process.stdout or "")[-400:],
+                (process.stderr or "")[-400:],
+            )
+
+            screenshot_payload = _collect_latest_screenshot(tmp_dir)
+            estimated_steps = _estimate_step_count(runtime_content)
+
+            latest_name = str(
+                ((screenshot_payload.get("latestScreenshot") or {}).get("name")) or ""
+            ).lower()
+
+            app.logger.info(
+                "row-screenshot-payload | marker=%s | has_url=%s | shot_count=%d",
+                marker,
+                bool(screenshot_payload.get("latestScreenshotUrl")),
+                len(screenshot_payload.get("screenshots") or []),
+            )
+
+            if latest_name.startswith("timeout_last_step_") or latest_name.startswith("error_last_step_"):
+                screenshot_source = "error_fallback"
+            elif screenshot_payload.get("latestScreenshotUrl"):
+                screenshot_source = "last_step"
+            else:
+                screenshot_source = "none"
+
             return {
                 "success": process.returncode == 0,
                 "stdout": process.stdout,
@@ -244,9 +400,27 @@ def execute_test_locally(
                 "returnCode": process.returncode,
                 "injectedPreview": preview_content[-3000:],
                 "runtimeScript": runtime_content[-3000:],
-}
+                "stepCount": estimated_steps,
+                "stepsExecuted": estimated_steps,
+                "screenshotSource": screenshot_source,
+                **screenshot_payload,
+            }
         except subprocess.TimeoutExpired as e:
-            return {"success": False, "stdout": e.stdout or "", "stderr": f"Execution timeout after {timeout_sec}s", "returnCode": -1}
+            screenshot_payload = _collect_latest_screenshot(tmp_dir)
+            estimated_steps = _estimate_step_count(runtime_content)
+            has_shot = bool(screenshot_payload.get("latestScreenshotUrl"))
+            return {
+                "success": False,
+                "stdout": e.stdout or "",
+                "stderr": f"Execution timeout after {timeout_sec}s",
+                "returnCode": -1,
+                "injectedPreview": preview_content[-3000:],
+                "runtimeScript": runtime_content[-3000:],
+                "stepCount": estimated_steps,
+                "stepsExecuted": 0,
+                "screenshotSource": "timeout_process" if has_shot else "none",
+                **screenshot_payload,
+            }
         except Exception as e:
             return {"success": False, "stdout": "", "stderr": str(e), "returnCode": -2}
 
@@ -326,7 +500,20 @@ def _run_execution_job(execution_id: str, payload: Dict[str, Any]) -> None:
 
     try:
         test_cases = payload.get("testCases", [])
+
+        # Step budgeting: each row executes the full case script.
+        case_step_map: Dict[str, int] = {}
+        total_step_budget = 0
+        for tc in test_cases:
+            tc_id = str(tc.get("testCaseId") or "")
+            script_steps = max(1, _estimate_step_count(tc.get("finalScript", "")))
+            row_count = len(tc.get("rows", []) or [])
+            case_step_map[tc_id] = script_steps
+            total_step_budget += script_steps * max(1, row_count)
+
         with EXEC_LOCK:
+            EXECUTIONS[execution_id]["stepCount"] = total_step_budget
+            EXECUTIONS[execution_id]["stepsExecuted"] = 0
             EXECUTIONS[execution_id]["caseProgress"] = [
                 {
                     "testCaseId": str(tc.get("testCaseId") or ""),
@@ -338,16 +525,25 @@ def _run_execution_job(execution_id: str, payload: Dict[str, Any]) -> None:
                     "failCount": 0,
                     "startedAt": None,
                     "completedAt": None,
+                    "stepCount": case_step_map.get(str(tc.get("testCaseId") or ""), 0)
+                    * max(1, len(tc.get("rows", []) or [])),
+                    "stepsExecuted": 0,
+                    "latestScreenshotUrl": None,
+                    "latestScreenshot": None,
+                    "screenshotSource": "none",
+                    "latestRawError": None,
+                    "lastFailedRow": None,
                 }
                 for tc in test_cases
             ]
+
         timeout_sec = int(payload.get("runConfig", {}).get("timeoutSec", DEFAULT_TIMEOUT))
+        all_results_for_ai: List[Dict[str, Any]] = []
+        case_results: List[Dict[str, Any]] = []
+        steps_done = 0
 
-        all_results_for_ai = []
-        case_results = []
-
-        for tc in test_cases:
-            tc_id = tc.get("testCaseId")
+        for tc_index, tc in enumerate(test_cases):
+            tc_id = str(tc.get("testCaseId") or "")
             tc_name = tc.get("name", f"testcase-{tc_id}")
             final_script = tc.get("finalScript", "")
             rows = tc.get("rows", [])
@@ -359,13 +555,16 @@ def _run_execution_job(execution_id: str, payload: Dict[str, Any]) -> None:
                         cp["startedAt"] = _now_iso()
                         cp["currentRow"] = 0
                         cp["totalRows"] = len(rows)
+                        cp["latestRawError"] = None
+                        cp["lastFailedRow"] = None
                         break
 
             file_fallbacks = tc.get("fileFallbacks", {}) or {}
             if not isinstance(file_fallbacks, dict):
                 file_fallbacks = {}
 
-            per_row = []
+            per_row: List[Dict[str, Any]] = []
+
             for i, row in enumerate(rows):
                 with EXEC_LOCK:
                     EXECUTIONS[execution_id]["progress"] = {
@@ -375,16 +574,9 @@ def _run_execution_job(execution_id: str, payload: Dict[str, Any]) -> None:
                         "totalRowsInCase": len(rows),
                     }
 
-                with EXEC_LOCK:
-                    for cp in EXECUTIONS[execution_id].get("caseProgress", []):
-                        if cp.get("testCaseId") == tc_id:
-                            cp["currentRow"] = i + 1
-                            cp["totalRows"] = len(rows)
-                            break
-
                 clean_row = _sanitize_row(row)
 
-                # 3.2: Fill only empty Excel values from file fallback map
+                # Fill only empty Excel values from file fallback map.
                 for k, v in file_fallbacks.items():
                     key = str(k).strip()
                     if not key:
@@ -399,7 +591,22 @@ def _run_execution_job(execution_id: str, payload: Dict[str, Any]) -> None:
                     timeout_sec=timeout_sec,
                     marker=f"executionId={execution_id} | testCase={tc_name} | row={i + 1}",
                 )
+
+                step_inc = max(
+                    1, int(res.get("stepsExecuted") or case_step_map.get(tc_id, 1))
+                )
+                steps_done += step_inc
                 status = "PASS" if res["success"] else "FAIL"
+
+                app.logger.info(
+                    "row-result | exec=%s | tc=%s | row=%d/%d | has_url=%s | is_last_row=%s",
+                    execution_id,
+                    tc_id,
+                    i + 1,
+                    len(rows),
+                    bool(res.get("latestScreenshotUrl")),
+                    (i == len(rows) - 1),
+                )
 
                 row_result = {
                     "rowNumber": i + 1,
@@ -407,40 +614,118 @@ def _run_execution_job(execution_id: str, payload: Dict[str, Any]) -> None:
                     "stdout": res.get("stdout", ""),
                     "stderr": res.get("stderr", ""),
                     "inputData": clean_row,
+                    "latestScreenshotUrl": res.get("latestScreenshotUrl"),
+                    "latestScreenshot": res.get("latestScreenshot"),
+                    "screenshots": res.get("screenshots") or [],
+                    "screenshotSource": res.get("screenshotSource", "none"),
+                    "rawError": {
+                        "stderr": res.get("stderr", ""),
+                        "stdout": res.get("stdout", ""),
+                        "returnCode": res.get("returnCode", None),
+                    }
+                    if status == "FAIL"
+                    else None,
                 }
                 per_row.append(row_result)
 
-                all_results_for_ai.append({
-                    "Test Case": tc_name,
-                    "Status": status,
-                    "Data": clean_row,
-                    "Log": res.get("stdout", ""),
-                    "InjectedScript": res.get("injectedPreview", ""),
-                })
+                all_results_for_ai.append(
+                    {
+                        "Test Case": tc_name,
+                        "Status": status,
+                        "Data": clean_row,
+                        "Log": res.get("stdout", ""),
+                        "InjectedScript": res.get("injectedPreview", ""),
+                    }
+                )
 
-            case_results.append({
-                "testCaseId": tc_id,
-                "name": tc_name,
-                "rows": per_row,
-                "passCount": sum(1 for r in per_row if r["status"] == "PASS"),
-                "failCount": sum(1 for r in per_row if r["status"] == "FAIL"),
-            })
+                # Live execution updates after each row.
+                with EXEC_LOCK:
+                    EXECUTIONS[execution_id]["stepsExecuted"] = min(
+                        steps_done, EXECUTIONS[execution_id].get("stepCount", 0)
+                    )
+
+                    is_last_row_in_case = (i == len(rows) - 1)
+                    has_row_shot = bool(res.get("latestScreenshotUrl"))
+
+                    if has_row_shot:
+                        EXECUTIONS[execution_id]["latestScreenshotUrl"] = res.get("latestScreenshotUrl")
+                        EXECUTIONS[execution_id]["latestScreenshot"] = res.get("latestScreenshot")
+                        EXECUTIONS[execution_id]["screenshots"] = res.get("screenshots") or []
+                        EXECUTIONS[execution_id]["screenshotSource"] = res.get("screenshotSource", "none")
+
+                    app.logger.info(
+                        "row-assign-screenshot | exec=%s | tc=%s | row=%d | assign_url=%s | assign_count=%d",
+                        execution_id,
+                        tc_id,
+                        i + 1,
+                        bool(res.get("latestScreenshotUrl")),
+                        len(res.get("screenshots") or []),
+                    )
+
+                    for cp in EXECUTIONS[execution_id].get("caseProgress", []):
+                        if cp.get("testCaseId") == tc_id:
+                            cp["currentRow"] = i + 1
+                            cp["totalRows"] = len(rows)
+                            cp["stepsExecuted"] = min(
+                                (i + 1) * case_step_map.get(tc_id, 0),
+                                cp.get("stepCount", 0),
+                            )
+                            if has_row_shot:
+                                cp["latestScreenshotUrl"] = res.get("latestScreenshotUrl")
+                                cp["latestScreenshot"] = res.get("latestScreenshot")
+                                cp["screenshotSource"] = res.get("screenshotSource", "none")
+
+                            if status == "FAIL":
+                                cp["latestRawError"] = row_result.get("rawError")
+                                cp["lastFailedRow"] = i + 1
+                            break
+            pass_count = sum(1 for r in per_row if r["status"] == "PASS")
+            fail_count = sum(1 for r in per_row if r["status"] == "FAIL")
+            case_status = "failed" if fail_count > 0 else "completed"
+
+            case_results.append(
+                {
+                    "testCaseId": tc_id,
+                    "name": tc_name,
+                    "rows": per_row,
+                    "passCount": pass_count,
+                    "failCount": fail_count,
+                    "latestScreenshotUrl": next(
+                        (r.get("latestScreenshotUrl") for r in reversed(per_row) if r.get("latestScreenshotUrl")),
+                        None,
+                    ),
+                    "screenshotSource": next(
+                        (r.get("screenshotSource") for r in reversed(per_row) if r.get("latestScreenshotUrl")),
+                        "none",
+                    ),
+                }
+            )
 
             with EXEC_LOCK:
                 for cp in EXECUTIONS[execution_id].get("caseProgress", []):
                     if cp.get("testCaseId") == tc_id:
-                        cp["status"] = "completed"
+                        cp["status"] = case_status
                         cp["completedAt"] = _now_iso()
-                        cp["passCount"] = sum(1 for r in per_row if r["status"] == "PASS")
-                        cp["failCount"] = sum(1 for r in per_row if r["status"] == "FAIL")
+                        cp["passCount"] = pass_count
+                        cp["failCount"] = fail_count
                         cp["currentRow"] = len(rows)
                         cp["totalRows"] = len(rows)
                         break
 
         summary = _generate_ai_summary(all_results_for_ai)
+        total_fail = sum(c["failCount"] for c in case_results)
+        final_status = "failed" if total_fail > 0 else "completed"
+
+        app.logger.info(
+            "execution-finished | exec=%s | status=%s | top_has_url=%s | total_fail=%d",
+            execution_id,
+            final_status,
+            bool(EXECUTIONS[execution_id].get("latestScreenshotUrl")),
+            total_fail,
+        )
 
         with EXEC_LOCK:
-            EXECUTIONS[execution_id]["status"] = "completed"
+            EXECUTIONS[execution_id]["status"] = final_status
             EXECUTIONS[execution_id]["completedAt"] = _now_iso()
             EXECUTIONS[execution_id]["progress"] = None
             EXECUTIONS[execution_id]["result"] = {
@@ -451,14 +736,24 @@ def _run_execution_job(execution_id: str, payload: Dict[str, Any]) -> None:
                 "totalPass": sum(c["passCount"] for c in case_results),
                 "totalFail": sum(c["failCount"] for c in case_results),
             }
+            if final_status == "failed":
+                EXECUTIONS[execution_id]["error"] = f"{total_fail} row(s) failed"
+                EXECUTIONS[execution_id]["rawError"] = {
+                    "type": "ExecutionFailure",
+                    "totalFail": total_fail,
+                }
+
     except Exception:
         with EXEC_LOCK:
             EXECUTIONS[execution_id]["status"] = "failed"
             EXECUTIONS[execution_id]["completedAt"] = _now_iso()
             EXECUTIONS[execution_id]["progress"] = None
             EXECUTIONS[execution_id]["error"] = traceback.format_exc()
+            EXECUTIONS[execution_id]["rawError"] = {
+                "type": "ExecutionJobError",
+                "traceback": traceback.format_exc(),
+            }
 
-        with EXEC_LOCK:
             for cp in EXECUTIONS[execution_id].get("caseProgress", []):
                 if cp.get("status") == "running":
                     cp["status"] = "failed"
@@ -598,9 +893,22 @@ def start_execution():
                     "failCount": 0,
                     "startedAt": None,
                     "completedAt": None,
+                    "stepCount": 0,
+                    "stepsExecuted": 0,
+                    "latestScreenshotUrl": None,
+                    "latestScreenshot": None,
+                    "screenshotSource": "none",
+                    "latestRawError": None,
+                    "lastFailedRow": None,
                 }
                 for tc in test_cases
-            ],       
+            ],
+            "stepCount": 0,
+            "stepsExecuted": 0,
+            "latestScreenshotUrl": None,
+            "latestScreenshot": None,
+            "screenshots": [],    
+            "screenshotSource": "none", 
         }
 
     thread = threading.Thread(
